@@ -1,1 +1,1 @@
-feat(builder): expose every config-only setting as a flag
+fix(telegram): unwrap array args so Tg-Api is actually called
