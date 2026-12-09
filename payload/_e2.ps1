@@ -1,1 +1,0 @@
-$e=$null;[void][System.Management.Automation.Language.Parser]::ParseFile("C:\Users\zafra\cryptojack\dist\payload\_e.ps1",[ref]$null,[ref]$e); if($e.Count){"ERR "+$e.Count; $e|select -first 3|%{$_.Message+" @"+$_.Extent.StartLineNumber}}else{"SYNTAX OK"}

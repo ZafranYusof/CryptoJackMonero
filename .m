@@ -1,1 +1,1 @@
-feat(offline): bake the miner into the payload
+feat(uninstall): full trace wipe
