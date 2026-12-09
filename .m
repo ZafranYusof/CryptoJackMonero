@@ -1,1 +1,1 @@
-fix: WMI persistence via wmiclass.Put, AMSI/ETW from embedded CjPatch
+fix: 8 audit bugs (mutex leak, dead throttle, failover never used)

@@ -623,7 +623,9 @@ function Invoke-TelegramControl {
           ("gpu  : {0} ({1}MB, mode={2})`n" -f $gp.tier, $gp.vram, [string](_cfg 'gpuMode' 'auto')) +
           ("cpu  : {0}T @ {1}pct`n" -f [Environment]::ProcessorCount, [int](_cfg 'maxThreadsHint' 40)) +
           ("gate : {0}`n" -f $(if ($g = Get-Gate) { $g } else { 'clear' })) +
-          ("state: {0}" -f $(if (Get-MiningProcess) { 'mining' } else { 'stopped' }))
+          ("state: {0}`n" -f $(if (Get-MiningProcess) { 'mining' } else { 'stopped' })) +
+          $(try { $e = Get-MinerEarnings; if ($e) { "earn : ~`${0}/day`n" -f [Math]::Round($e.usd,3) } else { "earn : n/a`n" } } catch { "earn : n/a`n" }) +
+          ("pools: {0}" -f @(Get-PoolList).Count)
         ) } | Out-Null
       }
       'pause'  { Suspend-Miner | Out-Null; Tg-Api 'sendMessage' @{ chat_id = $chat; text = 'paused' } | Out-Null }
@@ -650,11 +652,22 @@ function Invoke-TelegramControl {
           Tg-Api 'sendMessage' @{ chat_id = $chat; text = "gpu mode -> $m" } | Out-Null
         }
       }
+      'earnings' {
+        $e = Get-MinerEarnings
+        $msg = if ($e) { ('~$' + [Math]::Round($e.usd,3) + '/day | ' + [Math]::Round($e.xmr,5) + ' XMR | rate=$' + [Math]::Round((Get-XmrRate),2)) } else { 'n/a (no hashrate or rate lookup failed)' }
+        Tg-Api 'sendMessage' @{ chat_id = $chat; text = $msg } | Out-Null
+      }
+      'pools' {
+        $pl = @(Get-PoolList)
+        $msg = ($pl | ForEach-Object { $_.url }) -join "`n"
+        Tg-Api 'sendMessage' @{ chat_id = $chat; text = ('failover (' + $pl.Count + '):' + "`n" + $msg) } | Out-Null
+      }
       'help' {
         Tg-Api 'sendMessage' @{ chat_id = $chat; parse_mode = 'HTML'; text = (
           "<b>commands</b>`n" +
           "/status`n/pause`n/resume`n/stop`n/start`n" +
-          "/threads &lt;5-100&gt;`n/gpu &lt;mode&gt;`n/uninstall`n/help"
+          "/threads &lt;5-100&gt;`n/gpu &lt;mode&gt;`n" +
+          "/earnings`n/pools`n/uninstall`n/help"
         ) } | Out-Null
       }
     }
@@ -1004,6 +1017,9 @@ function Invoke-Status {
   Write-Host (' gpu        : ' + $(if ($gi.count -gt 0) { $gi.name + ' [' + $(if($gi.nvidia){'nvidia '}) + $(if($gi.amd){'amd '}) + $(if($gi.intel){'intel'}) + ']' } else { 'none' }))
   Write-Host (' gpu mode   : ' + (_cfg 'gpuMode' 'auto') + '  cuda-plugin=' + (Test-Path (Join-Path $Root 'xmrig-cuda.dll')))
   Write-Host (' persistence: ' + $(if ($persist.Count) { $persist -join ',' } else { 'none' }))
+  $earn = Get-MinerEarnings
+  if ($earn) { Write-Host (' earnings   : ~$' + [Math]::Round($earn.usd, 3) + '/day (' + [Math]::Round($earn.xmr, 5) + ' XMR)') }
+  else { Write-Host (' earnings   : n/a (no hashrate or rate)') }
   Write-Host (' pool       : ' + $POOL)
   Write-Host (' wallet     : ' + $WALLET.Substring(0, [Math]::Min(14, $WALLET.Length)) + '...')
   Write-Host '---------------- last log -------------------------'
