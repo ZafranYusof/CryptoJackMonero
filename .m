@@ -1,1 +1,1 @@
-fix: 8 audit bugs (mutex leak, dead throttle, failover never used)
+feat(builder): expose every config-only setting as a flag

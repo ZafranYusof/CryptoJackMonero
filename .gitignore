@@ -25,3 +25,6 @@ payload/CjPatch.dll
 build/CjPatch.dll
 
 build/_launcher.cs
+
+# test harness scratch
+build/_*

