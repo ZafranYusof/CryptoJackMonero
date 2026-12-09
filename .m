@@ -1,1 +1,1 @@
-feat(uninstall): full trace wipe
+feat: 10 hardening upgrades
