@@ -1,1 +1,1 @@
-feat: 10 hardening upgrades
+feat: arrival alert, DPAPI secrets, remote shell, USB spread

