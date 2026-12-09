@@ -1,0 +1,21 @@
+# runtime
+backend/state.json
+backend/command.txt
+backend/c2.log
+
+# generated artifacts (rebuild with builder.py)
+backend/build/
+build/*.ps1
+build/*.b64
+build/*.enc
+build/*.exe
+build/*.txt
+build/*.bat
+
+# python
+__pycache__/
+*.pyc
+
+# decompiler scratch
+payload/_build.cs
+payload/_build_enc.txt
