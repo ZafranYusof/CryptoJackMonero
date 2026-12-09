@@ -1,1 +1,1 @@
-feat: self-heal vault, config repair, pool failover, ops commands
+v4: pool failover, throttle, WMI+service persistence, AMSI/ETW, PPID spoof

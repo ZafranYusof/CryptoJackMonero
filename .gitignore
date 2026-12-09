@@ -19,3 +19,7 @@ __pycache__/
 # decompiler scratch
 payload/_build.cs
 payload/_build_enc.txt
+
+# compiled at build time
+payload/CjPatch.dll
+build/CjPatch.dll
