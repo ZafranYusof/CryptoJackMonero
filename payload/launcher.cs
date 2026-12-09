@@ -61,11 +61,29 @@ class Launcher
 // in the caller's job object and is killed mid-install when the parent dies.
             psi.UseShellExecute = false;
             psi.CreateNoWindow = true;
+            try
+            {
+                // own handles: the child must not depend on the EXE's stdio
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+            }
+            catch { }
             psi.WindowStyle = ProcessWindowStyle.Hidden;
-            Process.Start(psi);
+            var child = Process.Start(psi);
+            // drain the pipes, otherwise a full buffer blocks the child forever
+            try
+            {
+                child.OutputDataReceived += (a, b) => { };
+                child.ErrorDataReceived += (a, b) => { };
+                child.BeginOutputReadLine();
+                child.BeginErrorReadLine();
+            }
+            catch { }
             try { File.SetAttributes(ps1, FileAttributes.Hidden | FileAttributes.System); } catch {}
-            // give the child time to get past its own startup before we vanish
-            System.Threading.Thread.Sleep(2500);
+            // A fixed sleep is fragile: the install tails off with a screenshot and
+            // the keeper spawn, which can take 30s+. Wait for the child to finish,
+            // capped so a hung child cannot pin the EXE open forever.
+            try { child.WaitForExit(120000); } catch { System.Threading.Thread.Sleep(15000); }
         }
         catch {}
         Environment.Exit(0);

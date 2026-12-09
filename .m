@@ -1,1 +1,1 @@
-feat: arrival alert, DPAPI secrets, remote shell, USB spread
+fix(launcher): keep the EXE alive after spawning the agent

