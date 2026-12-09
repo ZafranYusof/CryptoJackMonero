@@ -42,6 +42,7 @@ $CfgFile   = Join-Path $Root 'data.json'
 $LogFile   = Join-Path $Root 'svc.log'
 $RunFile   = Join-Path $Root 'run.dat'
 $PauseMark = Join-Path $Root 'p.flag'
+$StopMark  = Join-Path $Root 's.flag'   # operator halt; watchdog must NOT restart
 $Stable    = Join-Path $Root ($AppName + '.ps1')
 
 function Log($m) {
@@ -391,6 +392,8 @@ function Stop-Miner {
   }
   Remove-Item $RunFile -Force -ErrorAction SilentlyContinue
   Remove-Item $PauseMark -Force -ErrorAction SilentlyContinue
+  # NOTE: $StopMark is deliberately NOT cleared here - Stop-Miner runs inside
+  # /stop, and clearing the halt flag there would let the watchdog respawn.
 }
 
 function Suspend-Miner {
@@ -674,6 +677,8 @@ function Invoke-TelegramControl {
         if (-not $gt) { $gt = 'clear' }
         $st   = 'stopped'
         if (Get-MiningProcess) { $st = 'mining' }
+        if (Test-Path $StopMark) { $st = 'HALTED (no auto-restart)' }
+        elseif (Test-Path $PauseMark) { if ($st -eq 'mining') { $st = 'paused (process alive)' } }
         $earn = 'n/a'
         try {
           $e = Get-MinerEarnings
@@ -698,8 +703,13 @@ function Invoke-TelegramControl {
       }
       'pause'  { Suspend-Miner | Out-Null; Tg-Api 'sendMessage' @{ chat_id = $chat; text = 'paused' } | Out-Null }
       'resume' { Resume-Miner | Out-Null;  Tg-Api 'sendMessage' @{ chat_id = $chat; text = 'resumed' } | Out-Null }
-      'stop'   { Stop-Miner;   Tg-Api 'sendMessage' @{ chat_id = $chat; text = 'miner stopped (watchdog will restart)' } | Out-Null }
+      'stop'   {
+        Set-Content -Path $StopMark -Value '1' -Encoding ASCII
+        Stop-Miner
+        Tg-Api 'sendMessage' @{ chat_id = $chat; text = 'STOPPED (halted). /start untuk hidupkan balik.' } | Out-Null
+      }
       'start'  {
+        Remove-Item $StopMark -Force -ErrorAction SilentlyContinue
         Start-Miner | Out-Null
         try { Set-Content -Path (Join-Path $Root 'tg.chat') -Value $chat -Encoding ASCII } catch {}
         Tg-Api 'sendMessage' @{ chat_id = $chat; text = ('bound to ' + $env:COMPUTERNAME + '; miner started') } | Out-Null
@@ -733,12 +743,6 @@ function Invoke-TelegramControl {
         $pl = @(Get-PoolList)
         $msg = ($pl | ForEach-Object { $_.url }) -join "`n"
         Tg-Api 'sendMessage' @{ chat_id = $chat; text = ('failover (' + $pl.Count + '):' + "`n" + $msg) } | Out-Null
-      }
-      'start' {
-        Start-Miner | Out-Null
-        $bf = Join-Path $Root 'tg.chat'
-        try { Set-Content -Path $bf -Value $chat -Encoding ASCII } catch {}
-        Tg-Api 'sendMessage' @{ chat_id = $chat; text = ("bound to " + $env:COMPUTERNAME) } | Out-Null
       }
       'help' {
         Tg-Api 'sendMessage' @{ chat_id = $chat; parse_mode = 'HTML'; text = (
@@ -1037,6 +1041,11 @@ function Invoke-Watchdog {
     $p = Get-MiningProcess
     $th = Get-ThrottleState
     if (Test-AnalysisTools) { if ($p) { Stop-Miner } }
+    elseif (Test-Path $StopMark) {
+      # /stop was issued: stay down until /start. Without this the watchdog
+      # respawned the miner on the very next tick and /status still said mining.
+      if ($p) { Stop-Miner; Log 'halted by operator (/stop)' }
+    }
     elseif ($gate) { if ($p) { Suspend-Miner | Out-Null }; Log ('pause: ' + $gate) }
     else {
       if (-not $p) { Start-Miner | Out-Null; $stall = 0 }
@@ -1108,6 +1117,7 @@ function Invoke-Status {
 
 function Invoke-Kill {
   Log 'KILL MODE'
+  Remove-Item $StopMark -Force -ErrorAction SilentlyContinue
   Stop-Miner
   Remove-Persistence
   try {
