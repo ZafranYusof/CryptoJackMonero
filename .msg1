@@ -1,0 +1,15 @@
+feat: fleet control, live config push, loopback panel, USB/LAN spread
+
+- identity: Get-MachineId as a stable fleet key
+- state: Save/Load-OperatorState mirrors HKCU so a wiped folder can rebuild
+  with the right wallet, pool and tag
+- control: Set-RuntimeCfg applies live; fleet.json with /all, /tag, /peer,
+  /ping and /set
+- panel: Start-Panel serves loopback JSON plus a table view
+- spread: Copy-ToRemovable and Spread-ToHosts over C$\Users\Public and
+  remote Win32_Process
+- persistence: third layer through schtasks /SC MINUTE, needs no admin
+
+Fixes: Get-FleetList returned a wrapped PSObject so Where-Object matched
+nothing. Insure-Self only wrote the daemon when absent, so upgrades kept
+running the old ValidateSet and rejected new modes.

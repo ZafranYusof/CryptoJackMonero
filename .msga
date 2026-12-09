@@ -1,0 +1,18 @@
+fix(clean): resolve 9 audit findings, 3 critical
+
+- kill gate: the second pass matched its own command line and stopped itself
+  before the wipe ran; both passes now exclude $PID
+- gates: attentionPause and clearRivals were written by the builder but never
+  read, so both were inert
+- integrity: exeSha was never populated; the expected hash now lives in sha.txt
+  because data.json is rewritten on every config write
+- fleet: Save-FleetList merges on disk instead of truncating for concurrent
+  writers
+- config: /set validates threads, maxTemp, pool, hours and battery
+- spread: capped at spreadMax
+- uninstall: also kills the panel, deletes the keeper task, drops HKCU
+- wipe: helper moved to Public before Remove-TraceFiles
+- cmd: batch loop vars use %%F
+
+Known gap at the time: svc.log could survive the wipe while the final host
+still held it.
