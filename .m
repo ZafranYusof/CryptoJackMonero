@@ -1,1 +1,1 @@
-fix(telegram): /stop must survive the watchdog
+feat(offline): bake the miner into the payload
