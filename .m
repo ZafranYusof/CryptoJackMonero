@@ -1,1 +1,1 @@
-fix: stop the 10-second miner restart loop
+fix(telegram): /stop must survive the watchdog
